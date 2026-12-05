@@ -249,32 +249,40 @@ away from being permanently undecryptable — that is exactly how the old `admin
 single point of failure. Every stack MUST encrypt to, at minimum:
 
 - **`bill`** — Bill's user key (recovery from his desktop): always a decryption path.
-- **the owning host key(s)** — the SSH-host-key-derived age recipient of every host
+- **the owning host key(s)** — the dedicated docker-domain age key of every host
   that deploys the stack, so each host self-decrypts with its own key.
 - **one recovery host** — a second host key (`inkling`, or `shellington` for
   inkling-hosted stacks) so no single host loss orphans the secret.
 
-Canonical age recipients (SSH-host-key-derived unless noted):
+Every recipient is **post-quantum hybrid** (ML-KEM-768 + X25519, `age1pq1…`, made with
+`age-keygen -pq`) since 2026-12-05. Never add an X25519 `age1…` key, and never derive a
+host key with `ssh-to-age`: an SSH key cannot yield a hybrid key, which is why the docker
+domain has dedicated keys (plan `docs/plans/2026-12-05-pqc-migration-plan.md`, phase E).
 
-| Alias | age recipient |
-|-------|---------------|
-| `bill` (user, recovery) | `age1ethpglzfashs0824tcg3cvuzcrucg66xgx25f9amlqdm6wh5qemq3ws8ac` |
-| `inkling` | `age19hy45afa73e6m8ltjz36qd0hpp2ekmd0kg72etr5deaydp845azqr92pem` |
-| `shellington` | `age1fcmjersjwuqecz9n58qf8n3pk46r7439fgzhdtjw5z9zq40sjygqfc5cz8` |
-| `tweak` | `age1l4qj6cf2cn469hr3fa743glnlzr9gk53j3l3az5muchsaepmnqhspuhe7m` |
-| `soos` | `age1g3vhtpfptz3klwvvw3qwyejg50neeqf0ac8lndvu0pdfv7wfqv8s3njelv` |
+| Alias | Holder | Public key |
+|-------|--------|------------|
+| `bill_pq` (user, recovery) | Bill's password manager; soos `~/.config/sops/age/keys.txt` | `recipients/bill.pub` (`age1pq1zpef…`) |
+| `inkling_pq` | inkling `~/.config/sops/age/keys.txt` | `recipients/inkling.pub` (`age1pq1rz3x…`) |
+| `shellington_pq` | shellington `~/.config/sops/age/keys.txt` | `recipients/shellington.pub` (`age1pq1h36t…`) |
+| `tweak_pq` | tweak `~/.config/sops/age/keys.txt` | `recipients/tweak.pub` (`age1pq17jv2…`) |
 
-A host's own recipient comes from its SSH host key:
-`ssh-to-age -i /etc/ssh/ssh_host_ed25519_key.pub`. For a host to decrypt with that
-key via the `sops` CLI, its `~/.config/sops/age/keys.txt` must be the age identity
-converted from the SSH host **private** key
-(`sudo ssh-to-age -private-key -i /etc/ssh/ssh_host_ed25519_key`), not a hand-rolled
-key. This aligns the docker workflow with the NixOS `sops-nix` model and lets the
-single `admin` key be retired.
+The public keys are about 1,960 characters; copy them whole from
+`~/repos/sops-age-keys/recipients/*.pub` (Gitea `Bill/sops-age-keys`, cloned on soos).
 
-Public keys are mirrored at `~/repos/sops-age-keys/recipients/*.pub` — keep that repo
-present and in sync on soos, inkling, shellington, and tweak (it currently exists
-only on inkling). Private keys stay at `~/.config/sops/age/keys.txt` (never committed).
+A host's docker key is the `docker_age_key` field of `~/NixOS/secrets/host-keys/<host>.yaml`
+(encrypted to bill). `scripts/bootstrap/restore-host-key.sh <host> <ssh-target>` seeds it into
+bill's `~/.config/sops/age/keys.txt` on that host. For a new docker host, create it on soos in
+`~/NixOS` and store it without printing it:
+
+```bash
+d=$(mktemp -d -p /dev/shm); age-keygen -pq -o "$d/key" 2>/dev/null
+age-keygen -y "$d/key" > ~/repos/sops-age-keys/recipients/<host>.pub      # the public key
+grep '^AGE-SECRET-KEY-PQ-1' "$d/key" | tr -d '\n' | jq -Rs . \
+  | sops set --value-stdin secrets/host-keys/<host>.yaml '["docker_age_key"]'
+shred -u "$d/key"; rmdir "$d"
+```
+
+Private keys stay in those `keys.txt` files and in the host-key store (never committed in plain text).
 
 ### .sops.yaml Configuration
 
@@ -283,15 +291,15 @@ Name recipients with anchors and list the multi-recipient set (never a bare sing
 
 ```yaml
 keys:
-  - &bill        age1ethpglzfashs0824tcg3cvuzcrucg66xgx25f9amlqdm6wh5qemq3ws8ac
-  - &inkling     age19hy45afa73e6m8ltjz36qd0hpp2ekmd0kg72etr5deaydp845azqr92pem
-  - &shellington age1fcmjersjwuqecz9n58qf8n3pk46r7439fgzhdtjw5z9zq40sjygqfc5cz8
+  - &bill_pq        age1pq1…   # full key from recipients/bill.pub
+  - &inkling_pq     age1pq1…   # recipients/inkling.pub
+  - &shellington_pq age1pq1…   # recipients/shellington.pub
 
 creation_rules:
   - path_regex: .*\.env$|.*env\.sops\.yaml$
     encrypted_regex: "^(.*_PASSWORD.*|.*_SECRET.*|.*_TOKEN.*|.*_KEY.*|SECRET_.*)$"
     key_groups:
-      - age: [*bill, *inkling, *shellington]
+      - age: [*bill_pq, *inkling_pq, *shellington_pq]
 ```
 
 After changing recipients, re-encrypt every existing file with
@@ -301,7 +309,7 @@ After changing recipients, re-encrypt every existing file with
 
 - **`path_regex`**: Must match the INPUT file when encrypting. The pattern `.*\.env$|.*env\.sops\.yaml$` matches both `.env` files (input) and `env.sops.yaml` files (output/edit).
 - **`encrypted_regex`**: Specifies which keys to encrypt. Uses `.*_TOKEN.*` (not `.*_TOKEN$`) to match fields CONTAINING `_TOKEN` like `PVE_TOKEN_VALUE`.
-- Recipients MUST be the multi-recipient set above (bill + owning host(s) + recovery), never a single `age:` key; mirror pubkeys at `~/repos/sops-age-keys/recipients/*.pub`
+- Recipients MUST be the multi-recipient set above (bill + owning host(s) + recovery), all `age1pq1…`, never a single `age:` key; mirror pubkeys at `~/repos/sops-age-keys/recipients/*.pub`
 - Comments and non-matching keys remain unencrypted
 
 **Common field patterns matched by encrypted_regex:**
